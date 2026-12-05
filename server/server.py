@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-MAX_SIZE = 2048 * 1024 * 1024  # 2 ГБ
+MAX_SIZE = 8 * 1024 * 1024 * 1024  # 8 ГБ
 LIMITS = {"name": 80, "version": 30, "author": 80, "description": 2000}
 
 
@@ -149,7 +149,7 @@ def make_handler(store, token):
             except ValueError:
                 size = 0
             if not 0 < size <= MAX_SIZE:
-                return self.reply(413, {"error": "Файл пустой или больше 2 ГБ"})
+                return self.reply(413, {"error": "Файл пустой или больше 8 ГБ"})
             file = secrets.token_hex(16) + ".apk"
             path = store.files / file
             saved = False
