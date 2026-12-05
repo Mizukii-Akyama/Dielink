@@ -9,7 +9,9 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
+import android.content.res.Configuration;
 import android.database.Cursor;
+import android.net.ConnectivityManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -17,13 +19,19 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.text.format.Formatter;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -37,6 +45,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -44,14 +53,22 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int PICK_APK = 1;
     private static final String INSTALL_ACTION = "com.dielink.store.INSTALL";
+    private static final String[] THEMES = {"Как в системе", "Светлая", "Тёмная"};
+    private static final String[] SORTS = {"Сначала новые", "Популярные", "По названию"};
 
     private final ExecutorService network = Executors.newFixedThreadPool(3);
     private final List<JSONObject> apps = new ArrayList<>();
-    private ArrayAdapter<String> adapter;
+    private SharedPreferences prefs;
+    private Ui ui;
+    private FrameLayout content;
+    private LinearLayout navigation;
+    private View catalog;
     private EditText search;
     private TextView status;
-    private SharedPreferences prefs;
+    private BaseAdapter adapter;
     private int searchNumber;
+    private int tab;
+    private boolean detailsOpen;
 
     private final BroadcastReceiver installResult = new BroadcastReceiver() {
         @Override
@@ -70,36 +87,41 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle state) {
-        super.onCreate(state);
         prefs = getSharedPreferences("dielink", MODE_PRIVATE);
+        int theme = prefs.getInt("theme", 0);
+        boolean systemDark = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        boolean dark = theme == 2 || (theme == 0 && systemDark);
+        setTheme(dark ? android.R.style.Theme_Material_NoActionBar
+                : android.R.style.Theme_Material_Light_NoActionBar);
+        super.onCreate(state);
+        ui = new Ui(this, dark);
+        getWindow().setStatusBarColor(ui.background);
+        getWindow().setNavigationBarColor(dark ? ui.background : 0xFF000000);
+        if (!dark) getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 
-        LinearLayout root = column();
-        root.setFitsSystemWindows(true);
-        search = field(root, "Поиск приложений", "");
-        LinearLayout buttons = new LinearLayout(this);
-        button(buttons, "Добавить", this::pickApk);
-        button(buttons, "Обновить", this::load);
-        button(buttons, "Настройки", this::showSettings);
-        root.addView(buttons);
-        status = new TextView(this);
-        root.addView(status);
-        ListView list = new ListView(this);
-        adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, new ArrayList<>());
-        list.setAdapter(adapter);
-        list.setOnItemClickListener((p, v, position, id) -> showApp(apps.get(position)));
-        root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout root = ui.column();
+        root.setBackgroundColor(ui.background);
+        content = new FrameLayout(this);
+        root.addView(content, new LinearLayout.LayoutParams(-1, 0, 1));
+        navigation = ui.row();
+        navigation.setBackground(ui.shape(ui.surface, 28));
+        navigation.setPadding(ui.dp(8), ui.dp(8), ui.dp(8), ui.dp(8));
+        add(root, navigation, 16, 4, 16, 12);
         setContentView(root);
-
-        search.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
-            public void onTextChanged(CharSequence s, int a, int b, int c) { }
-            public void afterTextChanged(Editable s) { load(); }
-        });
+        catalog = buildCatalog();
 
         IntentFilter filter = new IntentFilter(INSTALL_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(installResult, filter, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(installResult, filter);
+        showTab(state == null ? 0 : state.getInt("tab"));
         load();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putInt("tab", tab);
     }
 
     @Override
@@ -109,80 +131,234 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    @Override
+    public void onBackPressed() {
+        if (detailsOpen || tab != 0) showTab(detailsOpen ? tab : 0);
+        else super.onBackPressed();
+    }
+
+    // ---------- Навигация ----------
+
+    private void showTab(int index) {
+        tab = index;
+        detailsOpen = false;
+        content.removeAllViews();
+        content.addView(index == 0 ? catalog : buildSettings());
+        navigation.setVisibility(View.VISIBLE);
+        navigation.removeAllViews();
+        navItem("Каталог", 0);
+        navItem("Настройки", 1);
+    }
+
+    private void navItem(String name, int index) {
+        TextView item = ui.title(name, 14);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(0, ui.dp(12), 0, ui.dp(12));
+        item.setTextColor(tab == index ? ui.accent : ui.secondary);
+        item.setBackground(ui.ripple(tab == index ? ui.tonal : ui.surface, 22));
+        item.setOnClickListener(v -> showTab(index));
+        navigation.addView(item, new LinearLayout.LayoutParams(0, -2, 1));
+    }
+
     // ---------- Каталог ----------
+
+    private View buildCatalog() {
+        LinearLayout page = ui.column();
+
+        LinearLayout hero = ui.column();
+        hero.setBackground(ui.gradient(28));
+        hero.setPadding(ui.dp(20), ui.dp(18), ui.dp(20), ui.dp(18));
+        hero.addView(ui.title("Dielink", 30));
+        ((TextView) hero.getChildAt(0)).setTextColor(0xFFFFFFFF);
+        hero.addView(ui.label("Ваш магазин приложений", 14, 0xDDFFFFFF));
+        LinearLayout actions = ui.row();
+        TextView publish = ui.pill("+ Добавить", false, v -> pickApk());
+        TextView refresh = ui.pill("Обновить", false, v -> load());
+        add(actions, publish, 0, 0, 8, 0, -2);
+        add(actions, refresh, 0, 0, 0, 0, -2);
+        add(hero, actions, 0, 14, 0, 0);
+        add(page, hero, 16, 12, 16, 0);
+
+        search = new EditText(this);
+        search.setHint("Поиск приложений");
+        search.setSingleLine(true);
+        search.setTextColor(ui.text);
+        search.setHintTextColor(ui.secondary);
+        search.setBackground(ui.shape(ui.surface, 24));
+        search.setPadding(ui.dp(20), ui.dp(14), ui.dp(20), ui.dp(14));
+        add(page, search, 16, 12, 16, 4);
+        search.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { }
+            public void afterTextChanged(Editable s) { load(); }
+        });
+
+        status = ui.label("", 14, ui.secondary);
+        status.setGravity(Gravity.CENTER);
+        add(page, status, 24, 8, 24, 0);
+
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        list.setSelector(android.R.color.transparent);
+        adapter = new BaseAdapter() {
+            public int getCount() { return apps.size(); }
+            public Object getItem(int position) { return apps.get(position); }
+            public long getItemId(int position) { return position; }
+            public View getView(int position, View old, ViewGroup parent) { return card(apps.get(position)); }
+        };
+        list.setAdapter(adapter);
+        page.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        return page;
+    }
+
+    private View card(JSONObject app) {
+        LinearLayout outer = ui.column();
+        outer.setPadding(ui.dp(16), ui.dp(5), ui.dp(16), ui.dp(5));
+        LinearLayout card = ui.row();
+        card.setBackground(ui.ripple(ui.surface, 22));
+        card.setPadding(ui.dp(14), ui.dp(14), ui.dp(14), ui.dp(14));
+        card.addView(ui.icon(app.optString("name"), 56));
+        LinearLayout info = ui.column();
+        info.setPadding(ui.dp(14), 0, ui.dp(8), 0);
+        TextView name = ui.title(app.optString("name"), 16);
+        name.setSingleLine(true);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        info.addView(name);
+        info.addView(ui.label(author(app), 13, ui.secondary));
+        String details = Formatter.formatShortFileSize(this, app.optLong("size"));
+        if (prefs.getBoolean("showDownloads", true)) details += "  •  ↓ " + app.optInt("downloads");
+        info.addView(ui.label(details, 12, ui.secondary));
+        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+        card.addView(ui.label("›", 26, ui.accent));
+        card.setOnClickListener(v -> showDetails(app));
+        outer.addView(card);
+        return outer;
+    }
 
     private void load() {
         int number = ++searchNumber;
         String url = server() + "/api/apps?q=" + Uri.encode(search.getText().toString());
         status.setText("Загрузка…");
+        status.setVisibility(View.VISIBLE);
         background(() -> {
-            HttpURLConnection c = open(url);
-            JSONArray json = new JSONArray(readText(c));
-            runOnUiThread(() -> {
-                if (number != searchNumber) return; // пришёл ответ на старый запрос
-                apps.clear();
-                adapter.clear();
-                for (int i = 0; i < json.length(); i++) {
-                    JSONObject app = json.optJSONObject(i);
-                    apps.add(app);
-                    adapter.add(app.optString("name") + "  " + app.optString("version")
-                            + "\n" + app.optString("author"));
-                }
-                status.setText(apps.isEmpty() ? "Ничего не найдено" : "");
-            });
+            try {
+                JSONArray json = new JSONArray(readText(open(url)));
+                runOnUiThread(() -> {
+                    if (number != searchNumber) return; // пришёл ответ на старый запрос
+                    apps.clear();
+                    for (int i = 0; i < json.length(); i++) apps.add(json.optJSONObject(i));
+                    sortApps();
+                    adapter.notifyDataSetChanged();
+                    status.setText("Пока ничего нет");
+                    status.setVisibility(apps.isEmpty() ? View.VISIBLE : View.GONE);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> {
+                    if (number != searchNumber) return;
+                    apps.clear();
+                    adapter.notifyDataSetChanged();
+                    status.setText("Нет связи с сервером.\nПроверьте, что он запущен, и адрес в настройках.");
+                    status.setVisibility(View.VISIBLE);
+                });
+            }
         });
     }
 
-    private void showApp(JSONObject app) {
-        String text = "Версия: " + app.optString("version")
-                + "\nАвтор: " + app.optString("author")
-                + "\nРазмер: " + android.text.format.Formatter.formatFileSize(this, app.optLong("size"))
-                + "\nСкачиваний: " + app.optInt("downloads")
-                + "\n\n" + app.optString("description");
-        AlertDialog.Builder dialog = new AlertDialog.Builder(this);
+    private void sortApps() {
+        int sort = prefs.getInt("sort", 0);
+        Comparator<JSONObject> order;
+        if (sort == 1) order = (a, b) -> b.optInt("downloads") - a.optInt("downloads");
+        else if (sort == 2) order = (a, b) -> a.optString("name").compareToIgnoreCase(b.optString("name"));
+        else order = (a, b) -> b.optInt("id") - a.optInt("id");
+        apps.sort(order);
+    }
+
+    // ---------- Страница приложения ----------
+
+    private void showDetails(JSONObject app) {
+        detailsOpen = true;
+        navigation.setVisibility(View.GONE);
+        LinearLayout page = ui.column();
+        page.setPadding(ui.dp(20), ui.dp(12), ui.dp(20), ui.dp(24));
+        add(page, ui.pill("‹ Назад", false, v -> showTab(tab)), 0, 0, 0, 20, -2);
+
+        LinearLayout header = ui.row();
+        header.addView(ui.icon(app.optString("name"), 84));
+        LinearLayout names = ui.column();
+        names.setPadding(ui.dp(16), 0, 0, 0);
+        names.addView(ui.title(app.optString("name"), 22));
+        names.addView(ui.label(author(app), 14, ui.accent));
+        header.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
+        page.addView(header);
+
+        LinearLayout stats = ui.row();
+        stat(stats, app.optString("version"), "версия");
+        stat(stats, Formatter.formatShortFileSize(this, app.optLong("size")), "размер");
+        stat(stats, String.valueOf(app.optInt("downloads")), "скачиваний");
+        add(page, stats, 0, 20, 0, 20);
+
+        TextView install = ui.pill("Установить", true, v -> requestInstall(app));
+        install.setBackground(ui.gradient(24));
+        install.setTextColor(0xFFFFFFFF);
+        page.addView(install, new LinearLayout.LayoutParams(-1, -2));
+
+        add(page, ui.title("Описание", 18), 0, 24, 0, 8);
+        String description = app.optString("description");
+        page.addView(ui.label(description.isEmpty() ? "Автор не добавил описание." : description, 15, ui.secondary));
+        add(page, ui.label("Опубликовано: " + app.optString("created"), 12, ui.secondary), 0, 16, 0, 0);
+
         if (!prefs.getString("token", "").isEmpty()) {
-            dialog.setNeutralButton("Удалить", (d, w) -> confirmDelete(app));
+            add(page, ui.pill("Удалить из магазина", false, v -> confirmDelete(app)), 0, 24, 0, 0);
         }
-        dialog.setTitle(app.optString("name"))
-                .setMessage(text)
-                .setPositiveButton("Установить", (d, w) -> install(app.optInt("id")))
-                .setNegativeButton("Закрыть", null)
-                .show();
+        content.removeAllViews();
+        content.addView(scroll(page));
     }
 
-    // ---------- Удаление (только с ключом владельца) ----------
-
-    private void confirmDelete(JSONObject app) {
-        new AlertDialog.Builder(this)
-                .setTitle("Удалить «" + app.optString("name") + "»?")
-                .setMessage("Приложение и его APK будут удалены из магазина без возможности восстановления.")
-                .setPositiveButton("Удалить", (d, w) -> delete(app.optInt("id")))
-                .setNegativeButton("Отмена", null)
-                .show();
+    private void stat(LinearLayout parent, String value, String caption) {
+        LinearLayout box = ui.column();
+        box.setGravity(Gravity.CENTER);
+        box.setBackground(ui.shape(ui.surface, 18));
+        box.setPadding(ui.dp(6), ui.dp(12), ui.dp(6), ui.dp(12));
+        TextView top = ui.title(value, 15);
+        top.setSingleLine(true);
+        top.setEllipsize(TextUtils.TruncateAt.END);
+        top.setGravity(Gravity.CENTER);
+        box.addView(top);
+        box.addView(ui.label(caption, 11, ui.secondary));
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+        params.setMargins(ui.dp(3), 0, ui.dp(3), 0);
+        parent.addView(box, params);
     }
 
-    private void delete(int id) {
-        String url = server() + "/api/apps/" + id;
-        String token = prefs.getString("token", "");
-        background(() -> {
-            HttpURLConnection c = open(url);
-            c.setRequestMethod("DELETE");
-            c.setRequestProperty("X-Token", token);
-            readText(c);
-            runOnUiThread(() -> {
-                toast("Удалено");
-                load();
-            });
-        });
+    private static String author(JSONObject app) {
+        String author = app.optString("author");
+        return author.isEmpty() ? "Автор не указан" : author;
     }
 
     // ---------- Установка ----------
 
+    private void requestInstall(JSONObject app) {
+        ConnectivityManager network = getSystemService(ConnectivityManager.class);
+        if (prefs.getBoolean("wifiOnly", false) && network.isActiveNetworkMetered()) {
+            toast("Скачивание по мобильной сети выключено в настройках");
+            return;
+        }
+        if (!prefs.getBoolean("confirm", true)) {
+            install(app.optInt("id"));
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Установить «" + app.optString("name") + "»?")
+                .setMessage("Устанавливайте только приложения, которым доверяете: магазин не проверяет их на вирусы.")
+                .setPositiveButton("Установить", (d, w) -> install(app.optInt("id")))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
     private void install(int id) {
         if (!getPackageManager().canRequestPackageInstalls()) {
             toast("Разрешите установку из Dielink и нажмите «Установить» ещё раз");
-            startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + getPackageName())));
+            openInstallPermission();
             return;
         }
         String url = server() + "/api/apps/" + id + "/download";
@@ -211,9 +387,45 @@ public class MainActivity extends Activity {
         });
     }
 
+    private void openInstallPermission() {
+        startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:" + getPackageName())));
+    }
+
+    // ---------- Удаление (только с ключом владельца) ----------
+
+    private void confirmDelete(JSONObject app) {
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить «" + app.optString("name") + "»?")
+                .setMessage("Приложение и его APK будут удалены из магазина без возможности восстановления.")
+                .setPositiveButton("Удалить", (d, w) -> delete(app.optInt("id")))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void delete(int id) {
+        String url = server() + "/api/apps/" + id;
+        String token = prefs.getString("token", "");
+        background(() -> {
+            HttpURLConnection c = open(url);
+            c.setRequestMethod("DELETE");
+            c.setRequestProperty("X-Token", token);
+            readText(c);
+            runOnUiThread(() -> {
+                toast("Удалено");
+                showTab(0);
+                load();
+            });
+        });
+    }
+
     // ---------- Добавление приложения ----------
 
     private void pickApk() {
+        if (prefs.getString("token", "").isEmpty()) {
+            toast("Публиковать может только владелец: укажите ключ в настройках");
+            return;
+        }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("application/vnd.android.package-archive");
@@ -227,7 +439,7 @@ public class MainActivity extends Activity {
     }
 
     private void showUploadForm(Uri file) {
-        LinearLayout form = column();
+        LinearLayout form = dialogColumn();
         EditText name = field(form, "Название *", "");
         EditText version = field(form, "Версия *", "1.0");
         EditText author = field(form, "Автор", "");
@@ -274,28 +486,113 @@ public class MainActivity extends Activity {
 
     // ---------- Настройки ----------
 
-    private void showSettings() {
-        LinearLayout form = column();
-        EditText address = field(form, "Адрес сервера", server());
-        EditText token = field(form, "Ключ загрузки", prefs.getString("token", ""));
-        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+    private View buildSettings() {
+        LinearLayout page = ui.column();
+        page.setPadding(ui.dp(16), ui.dp(16), ui.dp(16), ui.dp(16));
+        page.addView(ui.title("Настройки", 28));
+
+        section(page, "Внешний вид");
+        choice(page, "Тема", "theme", THEMES, this::recreate);
+        choice(page, "Порядок в каталоге", "sort", SORTS, () -> {
+            sortApps();
+            adapter.notifyDataSetChanged();
+            showTab(1);
+        });
+        toggle(page, "Показывать число скачиваний", "showDownloads", true);
+
+        section(page, "Установка");
+        toggle(page, "Спрашивать перед установкой", "confirm", true);
+        toggle(page, "Не скачивать по мобильной сети", "wifiOnly", false);
+        item(page, "Разрешение на установку",
+                getPackageManager().canRequestPackageInstalls() ? "Выдано" : "Не выдано",
+                this::openInstallPermission);
+
+        section(page, "Подключение");
+        item(page, "Адрес сервера", server(), () -> edit("Адрес сервера", "server", server(), false));
+        item(page, "Ключ владельца",
+                prefs.getString("token", "").isEmpty() ? "Не задан" : "Задан",
+                () -> edit("Ключ владельца", "token", prefs.getString("token", ""), true));
+        item(page, "Проверить связь", "Запросить каталог у сервера", this::testConnection);
+
+        section(page, "О приложении");
+        item(page, "Dielink", "Версия 2.0", () -> { });
+        return scroll(page);
+    }
+
+    private void section(LinearLayout page, String name) {
+        TextView title = ui.title(name, 14);
+        title.setTextColor(ui.accent);
+        add(page, title, 6, 20, 0, 4);
+    }
+
+    private void item(LinearLayout page, String name, String value, Runnable action) {
+        LinearLayout box = ui.column();
+        box.setBackground(ui.ripple(ui.surface, 18));
+        box.setPadding(ui.dp(18), ui.dp(14), ui.dp(18), ui.dp(14));
+        box.addView(ui.title(name, 15));
+        box.addView(ui.label(value, 13, ui.secondary));
+        box.setOnClickListener(v -> action.run());
+        add(page, box, 0, 4, 0, 4);
+    }
+
+    private void toggle(LinearLayout page, String name, String key, boolean initial) {
+        Switch view = new Switch(this);
+        view.setText(name);
+        view.setTextSize(15);
+        view.setTextColor(ui.text);
+        view.setBackground(ui.shape(ui.surface, 18));
+        view.setPadding(ui.dp(18), ui.dp(16), ui.dp(18), ui.dp(16));
+        view.setChecked(prefs.getBoolean(key, initial));
+        view.setOnCheckedChangeListener((button, checked) -> {
+            prefs.edit().putBoolean(key, checked).apply();
+            adapter.notifyDataSetChanged();
+        });
+        add(page, view, 0, 4, 0, 4);
+    }
+
+    private void choice(LinearLayout page, String name, String key, String[] options, Runnable after) {
+        item(page, name, options[prefs.getInt(key, 0)], () -> new AlertDialog.Builder(this)
+                .setTitle(name)
+                .setSingleChoiceItems(options, prefs.getInt(key, 0), (dialog, which) -> {
+                    prefs.edit().putInt(key, which).apply();
+                    dialog.dismiss();
+                    after.run();
+                })
+                .show());
+    }
+
+    private void edit(String name, String key, String current, boolean secret) {
+        LinearLayout form = dialogColumn();
+        EditText input = field(form, name, current);
+        if (secret) input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         new AlertDialog.Builder(this)
-                .setTitle("Настройки")
-                .setView(scroll(form))
+                .setTitle(name)
+                .setView(form)
                 .setPositiveButton("Сохранить", (d, w) -> {
-                    String value = address.getText().toString().trim().replaceAll("/+$", "");
-                    if (!value.isEmpty() && !value.contains("://")) value = "http://" + value;
-                    prefs.edit().putString("server", value)
-                            .putString("token", token.getText().toString().trim()).apply();
+                    String value = input.getText().toString().trim();
+                    if (key.equals("server")) {
+                        value = value.replaceAll("/+$", "");
+                        if (!value.isEmpty() && !value.contains("://")) value = "http://" + value;
+                    }
+                    prefs.edit().putString(key, value).apply();
+                    showTab(1);
                     load();
                 })
                 .setNegativeButton("Отмена", null)
                 .show();
     }
 
+    private void testConnection() {
+        String url = server() + "/api/apps";
+        background(() -> {
+            int count = new JSONArray(readText(open(url))).length();
+            runOnUiThread(() -> toast("Связь есть. Приложений в магазине: " + count));
+        });
+    }
+
     private String server() {
         String value = prefs.getString("server", "");
-        return value.isEmpty() ? "http://10.0.2.2:8000" : value; // 10.0.2.2 — компьютер из эмулятора
+        return value.isEmpty() ? "http://127.0.0.1:8000" : value;
     }
 
     // ---------- Вспомогательное ----------
@@ -309,10 +606,7 @@ public class MainActivity extends Activity {
             try {
                 task.run();
             } catch (Exception e) {
-                runOnUiThread(() -> {
-                    status.setText("Ошибка: " + e.getMessage());
-                    toast("Ошибка: " + e.getMessage());
-                });
+                runOnUiThread(() -> toast("Ошибка: " + e.getMessage()));
             }
         });
     }
@@ -357,17 +651,25 @@ public class MainActivity extends Activity {
         return Uri.encode(field.getText().toString().trim());
     }
 
-    private LinearLayout column() {
-        LinearLayout layout = new LinearLayout(this);
-        layout.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
-        layout.setPadding(pad, pad, pad, pad);
+    private void add(LinearLayout parent, View child, int left, int top, int right, int bottom) {
+        add(parent, child, left, top, right, bottom, -1);
+    }
+
+    private void add(LinearLayout parent, View child, int left, int top, int right, int bottom, int width) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(width, -2);
+        params.setMargins(ui.dp(left), ui.dp(top), ui.dp(right), ui.dp(bottom));
+        parent.addView(child, params);
+    }
+
+    private LinearLayout dialogColumn() {
+        LinearLayout layout = ui.column();
+        layout.setPadding(ui.dp(20), ui.dp(8), ui.dp(20), ui.dp(8));
         return layout;
     }
 
-    private ScrollView scroll(LinearLayout content) {
+    private ScrollView scroll(View child) {
         ScrollView view = new ScrollView(this);
-        view.addView(content);
+        view.addView(child);
         return view;
     }
 
@@ -378,13 +680,6 @@ public class MainActivity extends Activity {
         edit.setText(value);
         parent.addView(edit, new LinearLayout.LayoutParams(-1, -2));
         return edit;
-    }
-
-    private void button(LinearLayout parent, String title, Runnable action) {
-        Button button = new Button(this);
-        button.setText(title);
-        button.setOnClickListener(v -> action.run());
-        parent.addView(button, new LinearLayout.LayoutParams(0, -2, 1));
     }
 
     private void toast(String message) {
