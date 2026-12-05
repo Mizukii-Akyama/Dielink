@@ -139,12 +139,41 @@ public class MainActivity extends Activity {
                 + "\nРазмер: " + android.text.format.Formatter.formatFileSize(this, app.optLong("size"))
                 + "\nСкачиваний: " + app.optInt("downloads")
                 + "\n\n" + app.optString("description");
-        new AlertDialog.Builder(this)
-                .setTitle(app.optString("name"))
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this);
+        if (!prefs.getString("token", "").isEmpty()) {
+            dialog.setNeutralButton("Удалить", (d, w) -> confirmDelete(app));
+        }
+        dialog.setTitle(app.optString("name"))
                 .setMessage(text)
                 .setPositiveButton("Установить", (d, w) -> install(app.optInt("id")))
                 .setNegativeButton("Закрыть", null)
                 .show();
+    }
+
+    // ---------- Удаление (только с ключом владельца) ----------
+
+    private void confirmDelete(JSONObject app) {
+        new AlertDialog.Builder(this)
+                .setTitle("Удалить «" + app.optString("name") + "»?")
+                .setMessage("Приложение и его APK будут удалены из магазина без возможности восстановления.")
+                .setPositiveButton("Удалить", (d, w) -> delete(app.optInt("id")))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    private void delete(int id) {
+        String url = server() + "/api/apps/" + id;
+        String token = prefs.getString("token", "");
+        background(() -> {
+            HttpURLConnection c = open(url);
+            c.setRequestMethod("DELETE");
+            c.setRequestProperty("X-Token", token);
+            readText(c);
+            runOnUiThread(() -> {
+                toast("Удалено");
+                load();
+            });
+        });
     }
 
     // ---------- Установка ----------

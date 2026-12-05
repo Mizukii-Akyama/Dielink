@@ -22,6 +22,8 @@ Android Studio: Open → папка `android` → Run (или Build → Build AP
 - GET /api/apps/{id}/download — скачать APK
 - POST /api/apps?name=&version=&author=&description= — тело запроса: APK, заголовок X-Token
 
+- DELETE /api/apps/{id} — удалить приложение, заголовок X-Token
+
 ## Тесты
     cd server && python3 -m unittest -v
 

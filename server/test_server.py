@@ -55,6 +55,20 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.search(""), [])
         self.assertEqual(list(self.store.files.iterdir()), [])
 
+    def delete(self, app_id, token):
+        return urlopen(Request(f"{self.base}/{app_id}", method="DELETE", headers={"X-Token": token}))
+
+    def test_delete(self):
+        first = json.load(self.upload(self.apk))["id"]
+        second = json.load(self.upload(self.apk))["id"]
+        for app_id, token, code in ((first, "bad", 401), (999, "secret", 404)):
+            with self.assertRaises(HTTPError) as err:
+                self.delete(app_id, token)
+            self.assertEqual(err.exception.code, code)
+        self.delete(first, "secret")
+        self.assertEqual([a["id"] for a in self.search("")], [second])
+        self.assertEqual(len(list(self.store.files.iterdir())), 1)
+
     def test_missing_app(self):
         with self.assertRaises(HTTPError) as err:
             urlopen(f"{self.base}/999/download")

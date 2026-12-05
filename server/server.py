@@ -51,6 +51,15 @@ class Store:
                 (meta["name"], meta["version"], meta["author"], meta["description"], file, size),
             ).lastrowid
 
+    def delete(self, app_id):
+        with closing(self.connect()) as db, db:
+            row = db.execute("SELECT file FROM apps WHERE id=?", (app_id,)).fetchone()
+            if not row:
+                return False
+            (self.files / row["file"]).unlink(missing_ok=True)
+            db.execute("DELETE FROM apps WHERE id=?", (app_id,))
+            return True
+
     def take_download(self, app_id):
         with closing(self.connect()) as db, db:
             row = db.execute("SELECT file,size FROM apps WHERE id=?", (app_id,)).fetchone()
@@ -79,6 +88,20 @@ def make_handler(store, token):
             self.end_headers()
             self.wfile.write(body)
 
+        def authorized(self):
+            sent = self.headers.get("X-Token", "")
+            return hmac.compare_digest(sent.encode(), token.encode())
+
+        def do_DELETE(self):
+            parts = urlparse(self.path).path.strip("/").split("/")
+            if not self.authorized():
+                return self.reply(401, {"error": "Неверный ключ владельца"})
+            if len(parts) == 3 and parts[:2] == ["api", "apps"] \
+                    and parts[2].isascii() and parts[2].isdigit() and len(parts[2]) < 10 \
+                    and store.delete(int(parts[2])):
+                return self.reply(200, {"deleted": int(parts[2])})
+            self.reply(404, {"error": "Не найдено"})
+
         def do_GET(self):
             url = urlparse(self.path)
             parts = url.path.strip("/").split("/")
@@ -102,8 +125,7 @@ def make_handler(store, token):
             url = urlparse(self.path)
             if url.path != "/api/apps":
                 return self.reply(404, {"error": "Не найдено"})
-            sent = self.headers.get("X-Token", "")
-            if not hmac.compare_digest(sent.encode(), token.encode()):
+            if not self.authorized():
                 return self.reply(401, {"error": "Неверный ключ загрузки"})
             query = parse_qs(url.query)
             meta = {k: query.get(k, [""])[0].strip()[:n] for k, n in LIMITS.items()}
