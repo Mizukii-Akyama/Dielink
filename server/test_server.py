@@ -55,6 +55,12 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.search(""), [])
         self.assertEqual(list(self.store.files.iterdir()), [])
 
+    def test_large_upload_without_key_gets_clear_error(self):
+        with self.assertRaises(HTTPError) as err:
+            self.upload(b"x" * (30 * 1024 * 1024), token="")
+        self.assertEqual(err.exception.code, 401)
+        self.assertIn("ключ", json.load(err.exception)["error"])
+
     def delete(self, app_id, token):
         return urlopen(Request(f"{self.base}/{app_id}", method="DELETE", headers={"X-Token": token}))
 

@@ -92,6 +92,19 @@ def make_handler(store, token):
             sent = self.headers.get("X-Token", "")
             return hmac.compare_digest(sent.encode(), token.encode())
 
+        def reject(self, code, message):
+            """Дочитывает тело запроса и отвечает ошибкой, иначе клиент увидит Broken pipe."""
+            try:
+                left = min(int(self.headers.get("Content-Length", "0")), MAX_SIZE)
+            except ValueError:
+                left = 0
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    break
+                left -= len(chunk)
+            self.reply(code, {"error": message})
+
         def do_DELETE(self):
             parts = urlparse(self.path).path.strip("/").split("/")
             if not self.authorized():
@@ -126,11 +139,11 @@ def make_handler(store, token):
             if url.path != "/api/apps":
                 return self.reply(404, {"error": "Не найдено"})
             if not self.authorized():
-                return self.reply(401, {"error": "Неверный ключ загрузки"})
+                return self.reject(401, "Публиковать может только владелец: нужен ключ")
             query = parse_qs(url.query)
             meta = {k: query.get(k, [""])[0].strip()[:n] for k, n in LIMITS.items()}
             if not meta["name"] or not meta["version"]:
-                return self.reply(400, {"error": "Укажите название и версию"})
+                return self.reject(400, "Укажите название и версию")
             try:
                 size = int(self.headers.get("Content-Length", "0"))
             except ValueError:
