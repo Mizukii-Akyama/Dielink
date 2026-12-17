@@ -592,7 +592,7 @@ public class MainActivity extends Activity {
 
     private String server() {
         String value = prefs.getString("server", "");
-        return value.isEmpty() ? "http://127.0.0.1:8000" : value;
+        return value.isEmpty() ? "https://simple-bison-5973.a.tuna.free" : value;
     }
 
     // ---------- Вспомогательное ----------
