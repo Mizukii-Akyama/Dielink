@@ -685,4 +685,4 @@ public class MainActivity extends Activity {
     private void toast(String message) {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show();
     }
-}
+                }
